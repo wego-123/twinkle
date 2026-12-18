@@ -640,11 +640,20 @@ class SequenceParallel:
             raise NotImplementedError(
                 'SequenceParallel: Qwen3.5 linear attention sequence parallel does not support rp_world_size > 1 '
                 '(derived ring attention).')
-        from twinkle.kernel.ops.fla.npu import installed_fla_ops
+        from twinkle.kernel.ops.fla.npu import apply_qwen3_5_fla, installed_fla_ops
         from .linear_attention_sp import _FLA_CAUSAL_CONV1D_FN, _FLA_CHUNK_GATED_DELTA_RULE
 
         if Platform.device_prefix() == 'npu':
             linear_layers = [layer for layer in model.modules() if is_gated_delta_net(layer)]
+            if any(installed_fla_ops(layer) is None for layer in linear_layers):
+                # The ops are normally installed by the 'fla' kernel op (swift's --enable_kernel, or a
+                # cookbook-style kernelize). Self-heal here so packed SP only refuses when fla genuinely
+                # cannot load, not merely because the installer never ran; apply_qwen3_5_fla honours the
+                # TWINKLE_NPU_FLA kill-switch and degrades to no-op when fla/torch_npu are unavailable.
+                try:
+                    apply_qwen3_5_fla(model)
+                except Exception as exc:
+                    logger.warning(f'[NPU] [FLA] self-install failed: {exc}')
             self._packed_linear_supported = bool(linear_layers) and all(
                 installed_fla_ops(layer) is not None for layer in linear_layers)
         else:
@@ -1124,7 +1133,10 @@ class SequenceParallel:
                 'Ring SP requires sequences beginning at position zero; left padding is unsupported')
         padding_free = bool(inputs.pop('padding_free', False)) or self._is_packed_position_ids(positions)
         if padding_free and not self._packed_linear_supported:
-            raise NotImplementedError('Packed Qwen3.5 SP requires FLA or a supported native GDN kernel')
+            raise NotImplementedError('Packed Qwen3.5 SP requires FLA or a supported native GDN kernel; install '
+                                      'flash-linear-attention (with an Ascend-capable triton on NPU) and make sure '
+                                      'the fla kernel op gets applied to the model (swift: --enable_kernel; '
+                                      'twinkle: kernelize with the fla op)')
         if padding_free and not is_flash_attention_implementation(self.attn_implementation):
             raise NotImplementedError('Packed SP inputs require FlashAttention 2 or 3')
         self.extra_kwargs = {'position_ids': positions.clone(), 'padding_free': padding_free}

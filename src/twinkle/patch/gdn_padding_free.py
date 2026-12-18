@@ -57,7 +57,10 @@ def _patch_gdn_kernels_for_cu_seqlens(
     npu_ops = installed_fla_ops(mod)
     if is_npu:
         if npu_ops is None:
-            raise NotImplementedError('Packed GatedDeltaNet on Ascend requires the NPU flash-linear-attention kernels.')
+            raise NotImplementedError('Packed GatedDeltaNet on Ascend requires the NPU flash-linear-attention '
+                                      'kernels; install flash-linear-attention (with an Ascend-capable triton) and '
+                                      'make sure the fla kernel op gets applied to the model (swift: '
+                                      '--enable_kernel; twinkle: kernelize with the fla op)')
         causal_conv1d, chunk_gated_delta_rule = npu_ops
     else:
         causal_conv1d, chunk_gated_delta_rule = _get_flash_linear_attention_kernels()

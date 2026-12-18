@@ -758,6 +758,22 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
             apply_patch(self.model, GatedDeltaNetPaddingFreePatch, hf_config=self.hf_config, enable_sp=False)
         self._gdn_padding_free_enabled = bool(getattr(self.model, '_twinkle_gdn_padding_free_patched', False))
+        if self._gdn_padding_free_enabled:
+            # Packed forward refuses to run without the NPU fla ops (gdn_padding_free raises at the first
+            # packed step). They are normally installed by the 'fla' kernel op (swift's --enable_kernel, or
+            # a cookbook-style kernelize); self-heal here so packed runs work whenever fla is importable.
+            # apply_qwen3_5_fla honours TWINKLE_NPU_FLA and no-ops when fla/torch_npu are unavailable.
+            from twinkle.kernel.ops.fla.npu import apply_qwen3_5_fla, installed_fla_ops
+            from twinkle.utils import Platform
+            from twinkle.utils.transformers_utils import is_gated_delta_net
+
+            if Platform.device_prefix() == 'npu':
+                gdn_layers = [layer for layer in self.model.modules() if is_gated_delta_net(layer)]
+                if gdn_layers and any(installed_fla_ops(layer) is None for layer in gdn_layers):
+                    try:
+                        apply_qwen3_5_fla(self.model)
+                    except Exception as exc:
+                        logger.warning(f'[NPU] [FLA] self-install failed: {exc}')
 
     def _get_default_group(self):
         """Get the only group, else return the default one"""
