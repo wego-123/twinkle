@@ -3199,6 +3199,16 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         freeze_aligner = kwargs.pop('freeze_aligner', True)
         unwrapped_model = self.strategy.unwrap_model(self.model)
         if not isinstance(config_or_dir, str):
+            # The freeze-aware tower rewrite must run BEFORE prepare_adapter_config: with peft
+            # 0.19 the hook pre-expands the 'all-linear' sentinel into concrete names across the
+            # WHOLE model (frozen towers included). Consuming the sentinel first makes
+            # expand_multimodal_lora_target a no-op, so LoRA reaches the frozen vision tower --
+            # whose params FSDP2 keeps out of sharding (swift passes them via ignored_modules) --
+            # and the optimizer param_groups mix plain tensors with DTensors; torch foreach ops
+            # then crash (_foreach_mul_.Scalar: got mixed torch.Tensor and DTensor).
+            self._expand_multimodal_lora_target(
+                config_or_dir, unwrapped_model, freeze_llm=freeze_llm, freeze_vit=freeze_vit,
+                freeze_aligner=freeze_aligner)
             config_or_dir = self.strategy.prepare_adapter_config(config_or_dir, unwrapped_model)
 
         if getattr(self, '_enable_expert_parallel', False):

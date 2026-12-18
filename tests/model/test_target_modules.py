@@ -275,3 +275,63 @@ class TestConfigExpansionWrappers:
         config = SimpleNamespace(modules_to_save=['linear'])
         expand_modules_to_save(nn.Module(), config)
         assert config.modules_to_save == ['linear']
+
+
+def _peft_resolves_all_linear_itself() -> bool:
+    # peft >= 0.22 resolves the 'all-linear' sentinel inside get_peft_model, so the strategy hook
+    # stops pre-expanding (and consuming) it; the ordering contract below only binds peft 0.19.
+    try:
+        from peft.utils import transformers_weight_conversion as _twc
+
+        return hasattr(_twc, '_resolve_string_target_modules')
+    except ImportError:
+        return True
+
+
+_PEFT_RESOLVES_SENTINEL = pytest.mark.skipif(
+    _peft_resolves_all_linear_itself(), reason='peft resolves the all-linear sentinel itself; hook no longer consumes it')
+
+
+class TestAllLinearSentinelOrdering:
+    """expand_multimodal_lora_target must run BEFORE the strategy's prepare_adapter_config.
+
+    prepare_adapter_config pre-expands the 'all-linear' sentinel into concrete names across the
+    WHOLE model (frozen towers included) when peft 0.19 is installed; running it first orphans the
+    freeze-aware rewrite, so LoRA reaches the frozen vision tower -- whose params FSDP2 keeps out
+    of sharding (ignored_modules) -- and the optimizer mixes plain tensors with DTensors (torch
+    foreach crash in _multi_tensor_adam).
+    """
+
+    _FREEZE = dict(freeze_llm=False, freeze_vit=True, freeze_aligner=True)
+
+    def _visual_adapted(self, target_modules) -> bool:
+        if isinstance(target_modules, str):
+            return re.fullmatch(target_modules, 'visual.blocks.0.q_proj') is not None
+        return any(str(t) == 'visual.blocks.0.q_proj' or re.fullmatch(str(t), 'visual.blocks.0.q_proj')
+                   for t in target_modules)
+
+    @_PEFT_RESOLVES_SENTINEL
+    def test_expand_first_keeps_the_frozen_tower_out(self):
+        from peft import LoraConfig
+
+        from twinkle.model.transformers.strategy.base import TransformerStrategyBase
+
+        config = LoraConfig(target_modules='all-linear')
+        expand_multimodal_lora_target(_MultiModal(), config, _model_arch(), **self._FREEZE)
+        config = TransformerStrategyBase.prepare_adapter_config(object(), config, _MultiModal())
+        assert not self._visual_adapted(config.target_modules)
+        assert re.fullmatch(config.target_modules, 'language.layers.0.mlp.q_proj')
+
+    @_PEFT_RESOLVES_SENTINEL
+    def test_prepare_first_consumes_the_sentinel_and_adapts_the_frozen_tower(self):
+        # Documents the failure mode the ordering guard prevents: with the hook run first the
+        # sentinel is gone, the rewrite is a no-op, and concrete frozen-tower names survive.
+        from peft import LoraConfig
+
+        from twinkle.model.transformers.strategy.base import TransformerStrategyBase
+
+        config = LoraConfig(target_modules='all-linear')
+        config = TransformerStrategyBase.prepare_adapter_config(object(), config, _MultiModal())
+        expand_multimodal_lora_target(_MultiModal(), config, _model_arch(), **self._FREEZE)
+        assert isinstance(config.target_modules, (set, list, tuple))
+        assert self._visual_adapted(config.target_modules)
